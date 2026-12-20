@@ -1,0 +1,111 @@
+name: "SafeSlice CI Log Slicer"
+description: "Slice massive failing CI/pytest/cargo/build logs into verbatim root-cause tracebacks via SafeSlice (api.vitalfew.dev)."
+author: "vitalfew.dev"
+branding:
+  icon: "scissors"
+  color: "gray-dark"
+
+inputs:
+  api_key:
+    description: "SafeSlice API key (ss_live_...) from https://vitalfew.dev"
+    required: true
+  log_file:
+    description: "Path to the CI/build/test log file to slice"
+    required: true
+  hint:
+    description: "Query or failure hint (e.g. 'root cause error failure traceback')"
+    required: false
+    default: "root cause error failure traceback"
+  max_tokens:
+    description: "Target output budget in tokens (64..8192)"
+    required: false
+    default: "1200"
+  firewall_profile:
+    description: "Prompt-injection firewall profile (balanced, strict, high_precision)"
+    required: false
+    default: "balanced"
+  write_summary:
+    description: "Append sliced root cause to GITHUB_STEP_SUMMARY"
+    required: false
+    default: "true"
+
+outputs:
+  markdown:
+    description: "Verbatim sliced root-cause markdown"
+    value: ${{ steps.slice.outputs.markdown }}
+  reduction_pct:
+    description: "Token reduction percentage"
+    value: ${{ steps.slice.outputs.reduction_pct }}
+  quarantined_spans:
+    description: "Number of quarantined spans detected by the firewall"
+    value: ${{ steps.slice.outputs.quarantined_spans }}
+
+runs:
+  using: "composite"
+  steps:
+    - id: slice
+      shell: bash
+      env:
+        SAFESLICE_API_KEY: ${{ inputs.api_key }}
+        INPUT_LOG_FILE: ${{ inputs.log_file }}
+        INPUT_HINT: ${{ inputs.hint }}
+        INPUT_MAX_TOKENS: ${{ inputs.max_tokens }}
+        INPUT_FIREWALL: ${{ inputs.firewall_profile }}
+        INPUT_WRITE_SUMMARY: ${{ inputs.write_summary }}
+      run: |
+        python3 - <<'PY'
+        import json, os, sys, urllib.request, urllib.error
+
+        log_path = os.environ["INPUT_LOG_FILE"]
+        if not os.path.isfile(log_path):
+            print(f"::error::Log file not found: {log_path}")
+            sys.exit(1)
+
+        with open(log_path, "r", encoding="utf-8", errors="replace") as f:
+            raw_log = f.read(2_000_000)
+
+        payload = {
+            "query": os.environ.get("INPUT_HINT", "root cause error failure traceback"),
+            "text": raw_log,
+            "mode": "log",
+            "max_tokens": int(os.environ.get("INPUT_MAX_TOKENS", "1200")),
+            "firewall_profile": os.environ.get("INPUT_FIREWALL", "balanced"),
+        }
+        req = urllib.request.Request(
+            "https://api.vitalfew.dev/v1/slice",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Bearer {os.environ['SAFESLICE_API_KEY'].strip()}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "safeslice-ci-log-action/0.1.0",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            print(f"::error::SafeSlice API HTTP {exc.code}: {exc.read().decode('utf-8', 'replace')[:300]}")
+            sys.exit(1)
+
+        md = str(data.get("markdown") or "")
+        red = str(data.get("reduction_pct", 0))
+        q_spans = str(data.get("quarantined_spans", 0))
+
+        gh_out = os.environ.get("GITHUB_OUTPUT")
+        if gh_out:
+            with open(gh_out, "a", encoding="utf-8") as out:
+                out.write(f"reduction_pct={red}\n")
+                out.write(f"quarantined_spans={q_spans}\n")
+                out.write("markdown<<SAFESLICE_EOF\n")
+                out.write(md + "\n")
+                out.write("SAFESLICE_EOF\n")
+
+        if os.environ.get("INPUT_WRITE_SUMMARY", "true").lower() == "true":
+            summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+            if summary_path:
+                with open(summary_path, "a", encoding="utf-8") as s:
+                    s.write(f"## SafeSlice Root-Cause CI Summary (-{red}% tokens)\n\n")
+                    s.write(md + "\n")
+        PY
